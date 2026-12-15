@@ -1,0 +1,115 @@
+name: seal-build
+
+# Authored by Seal: golang.org/x/net ships no GitHub Actions CI (upstream tests
+# on Go's LUCI builders with `go test ./...`). This workflow mirrors that: it
+# packs the module zip with golang.org/x/mod/zip.CreateFromDir and runs the
+# full `go test ./...` suite on the Go version go.mod declares.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level Go test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Pack module zip
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the tree without this workflow, so the zip keeps
+          # the public module's exact member set (upstream ships no .github/).
+          SRC="$RUNNER_TEMP/modsrc"
+          mkdir -p "$SRC"
+          cp -a . "$SRC/"
+          rm -rf "$SRC/.git" "$SRC/.github"
+          HELPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$HELPER"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$HELPER"
+          go mod init example.com/zipper
+          go get golang.org/x/mod@v0.28.0
+          OUT="$RUNNER_TEMP/build_output"
+          mkdir -p "$OUT"
+          go run . golang.org/x/net v0.45.0 "$SRC" "$OUT/v0.45.0.zip"
+          unzip -l "$OUT/v0.45.0.zip" | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/build_output/v0.45.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        run: go build ./...
+
+      - name: Prepare network test environment
+        run: |
+          # The ipv4/ipv6/icmp/nettest suites skip unless loopback has IPv6,
+          # unprivileged ICMP sockets are allowed, and raw sockets can be opened.
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          ip addr show lo
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set +e
+          if [ -n "$TEST_FILTER" ]; then
+            go test -v -exec "sudo -E env PATH=$PATH" -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            rc=${PIPESTATUS[0]}
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; rc=1; }
+            done
+            LOG="$RUNNER_TEMP/scoped.log"
+          else
+            go test -v -exec "sudo -E env PATH=$PATH" ./... 2>&1 | tee "$RUNNER_TEMP/full.log"
+            rc=${PIPESTATUS[0]}
+            LOG="$RUNNER_TEMP/full.log"
+          fi
+          echo "==================== SKIPPED TESTS (name: reason) ===================="
+          awk '/^[[:space:]]+[A-Za-z0-9_]+\.go:[0-9]+: / {r=$0; sub(/^[[:space:]]+/, "", r); next} /^[[:space:]]*--- SKIP:/ {print $3 ": " (r == "" ? "(skipped by parent/subtest without message)" : r)} /^[[:space:]]*(=== RUN|--- PASS|--- FAIL)/ {r=""}' "$LOG" | sort -u | head -200
+          echo "==================== PACKAGE RESULTS ===================="
+          grep -E '^(ok|FAIL|\?)[[:space:]]' "$LOG" | awk '{print $1}' | sort | uniq -c
+          grep -E '^[[:space:]]*--- FAIL' "$LOG" | head -50
+          PASS=$(awk '/^[[:space:]]*--- PASS/ {n++} END {print n+0}' "$LOG")
+          TOP=$(awk '/^--- PASS/ {n++} END {print n+0}' "$LOG")
+          FAILN=$(awk '/^[[:space:]]*--- FAIL/ {n++} END {print n+0}' "$LOG")
+          SKIPN=$(awk '/^[[:space:]]*--- SKIP/ {n++} END {print n+0}' "$LOG")
+          echo "TEST SUMMARY: $PASS passed (incl. subtests), $TOP top-level passed, $FAILN failed, $SKIPN skipped"
+          exit $rc
